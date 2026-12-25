@@ -1,0 +1,7 @@
+/target/
+/measurements/
+/baseline.json
+/idle.json
+/active60.json
+/blank120.json
+/battery-refresh-test/
