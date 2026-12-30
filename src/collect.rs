@@ -165,7 +165,7 @@ fn selected_speed(path: impl AsRef<Path>) -> Option<String> {
         .find(|s| s.contains('*'))
         .map(|s| s.trim().to_owned())
 }
-fn graphics(root: &Path) -> Vec<Gpu> {
+fn graphics(root: &Path, strict_runtime: bool) -> Vec<Gpu> {
     let mut out = Vec::new();
     for card in entries(root.join("sys/class/drm")) {
         let name = id(&card);
@@ -185,7 +185,9 @@ fn graphics(root: &Path) -> Vec<Gpu> {
         if matches!(
             g.runtime_status.as_deref(),
             Some("suspended" | "suspending")
-        ) {
+        ) || (strict_runtime
+            && !matches!(g.runtime_status.as_deref(), Some("active" | "unsupported")))
+        {
             out.push(g);
             continue;
         }
@@ -458,6 +460,47 @@ pub(crate) fn parse_output_stats(line: &str) -> Option<OutputStats> {
         "overlay-frames",
         "plane-test-failures",
         "scanout-import-failures",
+        "render-attempts",
+        "gpu-output-begins",
+        "gpu-render-passes",
+        "gpu-swaps",
+        "accepted-composited-frames",
+        "accepted-direct-frames",
+        "accepted-overlay-frames",
+        "accepted-cursor-only-commits",
+        "kernel-composited-events",
+        "kernel-direct-events",
+        "kernel-overlay-events",
+        "kernel-cursor-only-events",
+        "kernel-unclassified-events",
+        "flip-timeouts",
+        "stale-completions",
+        "callbacks-only-skips",
+        "interactive-animation-requests",
+    ];
+    const GAUGES: &[&str] = &[
+        "period-ns",
+        "last-kernel-sequence",
+        "last-kernel-time-ms",
+        "draw-budget-ms",
+        "slowest-draw-ms",
+        "draw-completion-samples",
+        "draw-completion-p50-ms",
+        "draw-completion-p95-ms",
+        "experimental-vrr-qualified-flips",
+    ];
+    const FLAGS: &[&str] = &[
+        "hardware-cursor",
+        "vrr-kms-capable",
+        "experimental-vrr-private",
+        "experimental-vrr-cursor-clear-known",
+        "experimental-vrr-inhibited",
+        "experimental-vrr-lifetime-fault",
+        "experimental-vrr-timing-fault",
+        "experimental-vrr-device-authority-fault",
+        "experimental-vrr-local-resume-pending",
+        "experimental-vrr-local-resume-failed",
+        "experimental-vrr-recovery",
     ];
     for pair in fields.windows(2) {
         if COUNTERS.contains(&pair[0]) {
@@ -465,11 +508,28 @@ pub(crate) fn parse_output_stats(line: &str) -> Option<OutputStats> {
                 stats.counters.insert(pair[0].into(), n);
             }
         }
-        if pair[0] == "refresh-Hz" {
-            stats.refresh_hz = pair[1].parse().ok();
-        }
-        if pair[0] == "pacing-Hz" {
-            stats.pacing_hz = pair[1].parse().ok();
+        let numeric = || {
+            pair[1]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.)
+        };
+        match pair[0] {
+            "process-CPU-ms" => stats.process_cpu_ms = numeric(),
+            "refresh-Hz" => stats.refresh_hz = numeric(),
+            "pacing-Hz" => stats.pacing_hz = numeric(),
+            "vrr-last-accepted-hint" if ["enabled", "disabled", "unknown"].contains(&pair[1]) => {
+                stats.states.insert(pair[0].into(), pair[1].into());
+            }
+            key if FLAGS.contains(&key) && ["true", "false"].contains(&pair[1]) => {
+                stats.states.insert(key.into(), pair[1].into());
+            }
+            key if GAUGES.contains(&key) => {
+                if let Some(value) = numeric() {
+                    stats.gauges.insert(key.into(), value);
+                }
+            }
+            _ => {}
         }
     }
     // The existing debugger appends "reasons startup/resume/scene/surface/decoration N ...".
@@ -534,7 +594,7 @@ fn compositor() -> (Vec<OutputStats>, bool) {
 }
 #[cfg(test)]
 pub fn collect(root: &Path, elapsed_ms: u64, drm: bool, cutefish: bool) -> Sample {
-    collect_mode(root, elapsed_ms, drm, cutefish, false)
+    collect_mode(root, elapsed_ms, drm, cutefish, false, false)
 }
 pub fn collect_mode(
     root: &Path,
@@ -542,6 +602,7 @@ pub fn collect_mode(
     drm: bool,
     cutefish: bool,
     battery_only: bool,
+    extended: bool,
 ) -> Sample {
     let begin = Instant::now();
     let batteries = entries(root.join("sys/class/power_supply"))
@@ -578,7 +639,7 @@ pub fn collect_mode(
         };
     }
     let (processes, process_coverage) = processes(root);
-    let gpus = graphics(root);
+    let gpus = graphics(root, extended);
     let (drm_clients, drm_coverage) = drm_clients(root, &processes, drm);
     let power_zones = power_zones(root);
     let backlights = backlights(root);
@@ -589,6 +650,7 @@ pub fn collect_mode(
     } else {
         (Vec::new(), false)
     };
+    let extended = extended.then(|| crate::extended::collect(root));
     Sample {
         elapsed_ms,
         collection_ms: begin.elapsed().as_millis() as u64,
@@ -606,6 +668,7 @@ pub fn collect_mode(
         devices,
         compositor,
         compositor_available,
+        extended,
     }
 }
 #[cfg(test)]
@@ -717,6 +780,20 @@ mod tests {
         assert_eq!(clients[0].engines_ns["gfx"], 42);
         assert_eq!(clients[0].owners, vec!["Browser", "Helper"]);
         assert!(!coverage.budget_exhausted);
+    }
+    #[test]
+    fn current_compositor_stats_keep_rates_and_gauges_distinct() {
+        let p = parse_output_stats("Output scheduling \"eDP-1\" duration-ms 5000 process-CPU-ms 32.125 refresh-Hz 120 pacing-Hz 60 vrr-last-accepted-hint enabled experimental-vrr-private true experimental-vrr-qualified-flips 3 period-ns 8333333 renders 45 gpu-swaps 42 accepted-overlay-frames 3 kernel-cursor-only-events 8 flip-timeouts 0 hardware-cursor true draw-budget-ms 2.75 draw-completion-samples 60 draw-completion-p95-ms unavailable interactive-animation-requests 3").unwrap();
+        assert_eq!(p.process_cpu_ms, Some(32.125));
+        assert_eq!(p.counters["gpu-swaps"], 42);
+        assert_eq!(p.counters["kernel-cursor-only-events"], 8);
+        assert_eq!(p.counters["flip-timeouts"], 0);
+        assert_eq!(p.gauges["experimental-vrr-qualified-flips"], 3.);
+        assert_eq!(p.gauges["draw-budget-ms"], 2.75);
+        assert!(!p.gauges.contains_key("draw-completion-p95-ms"));
+        assert!(!p.counters.contains_key("draw-completion-samples"));
+        assert_eq!(p.states["vrr-last-accepted-hint"], "enabled");
+        assert_eq!(p.states["hardware-cursor"], "true");
     }
     #[test]
     fn compositor_reason_counts() {

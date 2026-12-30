@@ -4,7 +4,7 @@
 
 A lightweight, read-only Linux energy diagnostics CLI written in Rust. Battery Doctor records battery discharge alongside CPU, GPU, display and compositor activity so you can compare workloads and investigate power regressions. It is desktop-independent; Cutefish diagnostics are optional.
 
-This is an experimental collector (0.1.1), not a calibrated per-application power meter.
+This is an experimental collector (0.2.0), not a calibrated per-application power meter.
 
 ## Build and run
 
@@ -40,7 +40,21 @@ battery-doctor compare baseline.json changed.json --repeat-baseline restored.jso
   --change "Refresh rate"
 ```
 
-The optional `--cutefish` flag uses the compositor's existing read-only `org.cutefish.WindowDebug1.OutputStats` via `busctl`. If unavailable, the report explicitly says so. The optional `--drm-clients` flag samples visible DRM fdinfo counters with bounded work; permission errors and incomplete coverage are reported. Omit both flags for general Linux diagnostics. Use `--battery-only` as an observer-overhead control; it is incompatible with either detailed flag.
+The optional `--cutefish` flag uses the compositor's existing read-only `org.cutefish.WindowDebug1.OutputStats` via `busctl`. If unavailable, the report explicitly says so. The optional `--drm-clients` flag samples visible DRM fdinfo counters with bounded work; permission errors and incomplete coverage are reported. Omit both flags for general Linux diagnostics. Use `--battery-only` as an observer-overhead control; it is incompatible with `--drm-clients`, `--cutefish` and `--extended`.
+
+## Extended measurements
+
+```sh
+battery-doctor record --extended --cutefish --drm-clients --label idle --duration 180 --interval 5 --output A.json
+battery-doctor report A.json --tail 60
+battery-doctor compare A.json B.json --repeat-baseline A2.json --tail 60
+```
+
+`--extended` adds optional per-CPU activity counters, memory/swap/pressure, block I/O and network counters, GPU VRAM/GTT and clocks, thermal/fan sensors, battery electrical/charge details, runtime power-management residency and suspend counters. Unsupported or unreadable metrics are omitted. Hardware reads are bounded; the mode is intentionally more expensive than battery-only. Dynamic GPU sensors are not read when runtime power state is inactive or unknown.
+
+The extended report and comparison default to the final at most 60 seconds; `--tail N` selects the same final window for all statistics. Rates are differences over valid adjacent intervals; gauges are time-weighted, missing/reset intervals reduce coverage rather than becoming zero. A delta is shown only for matching units and complete coverage. The original full-session power calculation remains the default; short selected windows are exploratory, not proof of repeated effects.
+
+Cutefish diagnostics additionally expose accepted/native presentation events, rendering attempts/swaps, callback-only work, VRR states, and rolling draw timing. Process CPU time in output stats is global and must not be summed between monitors; reported rolling p50/p95 are not percentiles of the whole recording.
 
 ## Interpretation
 

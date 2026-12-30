@@ -1,5 +1,6 @@
 mod analysis;
 mod collect;
+mod extended;
 mod model;
 use model::Session;
 use std::{
@@ -11,13 +12,15 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const HELP: &str = "Battery Doctor 0.1.1 — read-only Linux diagnostics\n\
-Usage:\n  battery-doctor snapshot [--battery-only | --drm-clients] [--cutefish]\n\
-  battery-doctor record --label NAME --output FILE [--duration SECONDS] [--interval SECONDS] [--battery-only | --drm-clients] [--cutefish]\n\
-  battery-doctor diagnose --change TEXT --output-dir NEW_DIR [--duration SECONDS] [--interval SECONDS] [--settle SECONDS] [--battery-only | --drm-clients] [--cutefish]\n  battery-doctor report FILE\n  battery-doctor compare A.json B.json [--repeat-baseline A2.json] [--change TEXT]\n\
+const HELP: &str = "Battery Doctor 0.2.0 — read-only Linux diagnostics\n\
+Usage:\n  battery-doctor snapshot [--battery-only | --drm-clients] [--cutefish] [--extended]\n\
+  battery-doctor record --label NAME --output FILE [--duration SECONDS] [--interval SECONDS] [--battery-only | --drm-clients] [--cutefish] [--extended]\n\
+  battery-doctor diagnose --change TEXT --output-dir NEW_DIR [--duration SECONDS] [--interval SECONDS] [--settle SECONDS] [--battery-only | --drm-clients] [--cutefish] [--extended]\n  battery-doctor report FILE [--tail SECONDS]\n  battery-doctor compare A.json B.json [--repeat-baseline A2.json] [--change TEXT] [--tail SECONDS]\n\
 No root required. Records no command lines, files, browser URLs or window titles.\n\
 Record on battery for >=120 seconds per scenario; keep all other conditions constant.\n\
---drm-clients adds bounded per-client fdinfo sampling; --cutefish queries existing WindowDebug1.\n";
+--drm-clients adds bounded per-client fdinfo sampling; --cutefish queries existing WindowDebug1.\n\
+--extended adds optional CPU/memory, pressure, I/O, power and thermal telemetry.\n\
+--tail selects a final sample window for all reported/comparison metrics.\n";
 
 fn fail(s: impl Into<String>) -> Result<(), String> {
     Err(s.into())
@@ -85,15 +88,27 @@ fn save(path: &Path, s: &Session) -> Result<(), String> {
     let _ = fs::remove_file(&temp);
     result
 }
+#[derive(Clone, Copy)]
+struct CaptureMode {
+    drm: bool,
+    cutefish: bool,
+    battery_only: bool,
+    extended: bool,
+}
+
 fn capture(
     label: String,
     duration: u64,
     interval: u64,
-    drm: bool,
-    cutefish: bool,
     snapshot: bool,
-    battery_only: bool,
+    mode: CaptureMode,
 ) -> Result<Session, String> {
+    let CaptureMode {
+        drm,
+        cutefish,
+        battery_only,
+        extended,
+    } = mode;
     let root = Path::new("/");
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -110,6 +125,7 @@ fn capture(
         cutefish_requested: cutefish,
         drm_clients_requested: drm,
         battery_only_requested: battery_only,
+        extended_requested: extended,
         samples: Vec::new(),
     };
     let start = Instant::now();
@@ -128,6 +144,7 @@ fn capture(
             drm,
             cutefish,
             battery_only,
+            extended,
         ));
         if snapshot || elapsed >= duration * 1000 {
             break;
@@ -150,6 +167,28 @@ fn capture(
     Ok(session)
 }
 
+fn validate_mode(
+    battery_only: bool,
+    drm: bool,
+    cutefish: bool,
+    extended: bool,
+) -> Result<(), String> {
+    if battery_only && (drm || cutefish || extended) {
+        return fail(
+            "--battery-only cannot be combined with --drm-clients, --cutefish or --extended",
+        );
+    }
+    Ok(())
+}
+
+fn select_tail(session: &mut Session, seconds: u64) {
+    if let Some(last) = session.samples.last() {
+        let first_ms = last.elapsed_ms.saturating_sub(seconds * 1000);
+        let first = session.samples.partition_point(|s| s.elapsed_ms < first_ms);
+        session.samples.drain(..first);
+    }
+}
+
 fn prompt(text: &str) -> Result<(), String> {
     eprintln!("{text} Press Enter when ready (Ctrl+C to cancel).");
     let mut line = String::new();
@@ -164,9 +203,6 @@ fn prompt(text: &str) -> Result<(), String> {
 }
 
 fn diagnose(args: &[String]) -> Result<(), String> {
-    if !io::stdin().is_terminal() {
-        return fail("diagnose requires an interactive terminal; use record/compare for scripts.");
-    }
     let mut change = None;
     let mut dir = None;
     let mut duration = 180;
@@ -175,6 +211,7 @@ fn diagnose(args: &[String]) -> Result<(), String> {
     let mut drm = false;
     let mut cutefish = false;
     let mut battery_only = false;
+    let mut extended = false;
     let mut i = 1;
     while let Some(arg) = args.get(i) {
         match arg.as_str() {
@@ -186,12 +223,14 @@ fn diagnose(args: &[String]) -> Result<(), String> {
             "--drm-clients" => drm = true,
             "--cutefish" => cutefish = true,
             "--battery-only" => battery_only = true,
+            "--extended" => extended = true,
             _ => return fail(format!("Unknown diagnose argument: {arg}")),
         }
         i += 1;
     }
-    if battery_only && (drm || cutefish) {
-        return fail("--battery-only cannot be combined with --drm-clients or --cutefish");
+    validate_mode(battery_only, drm, cutefish, extended)?;
+    if !io::stdin().is_terminal() {
+        return fail("diagnose requires an interactive terminal; use record/compare for scripts.");
     }
     let change = change.ok_or("diagnose requires --change TEXT")?;
     let dir = dir.ok_or("diagnose requires --output-dir NEW_DIR")?;
@@ -218,7 +257,7 @@ fn diagnose(args: &[String]) -> Result<(), String> {
             eprintln!("Settling {settle}s...");
             thread::sleep(Duration::from_secs(settle));
         }
-        let check = collect::collect_mode(Path::new("/"), 0, false, false, true);
+        let check = collect::collect_mode(Path::new("/"), 0, false, false, true, false);
         if check.batteries.is_empty()
             || check.external_online.values().any(|v| *v)
             || check
@@ -235,10 +274,13 @@ fn diagnose(args: &[String]) -> Result<(), String> {
             label.into(),
             duration,
             interval,
-            drm,
-            cutefish,
             false,
-            battery_only,
+            CaptureMode {
+                drm,
+                cutefish,
+                battery_only,
+                extended,
+            },
         )?;
         save(&dir.join(format!("{label}.json")), &session)?;
         let result = analysis::power(&session);
@@ -250,7 +292,13 @@ fn diagnose(args: &[String]) -> Result<(), String> {
         }
         sessions.push(session);
     }
-    let result = analysis::compare(&sessions[0], &sessions[1], Some(&sessions[2]), &change);
+    let result = analysis::compare(
+        &sessions[0],
+        &sessions[1],
+        Some(&sessions[2]),
+        &change,
+        None,
+    );
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -287,6 +335,7 @@ fn run() -> Result<(), String> {
             let mut drm = false;
             let mut cutefish = false;
             let mut battery_only = false;
+            let mut extended = false;
             let mut label = "snapshot".to_owned();
             let mut output = None;
             let mut duration = 180u64;
@@ -297,6 +346,7 @@ fn run() -> Result<(), String> {
                     "--drm-clients" => drm = true,
                     "--cutefish" => cutefish = true,
                     "--battery-only" => battery_only = true,
+                    "--extended" => extended = true,
                     "--label" if command == "record" => label = take_value(&args, &mut i, arg)?,
                     "--output" if command == "record" => {
                         output = Some(PathBuf::from(take_value(&args, &mut i, arg)?))
@@ -311,9 +361,7 @@ fn run() -> Result<(), String> {
                 }
                 i += 1;
             }
-            if battery_only && (drm || cutefish) {
-                return fail("--battery-only cannot be combined with --drm-clients or --cutefish");
-            }
+            validate_mode(battery_only, drm, cutefish, extended)?;
             let output = if command == "record" {
                 Some(output.ok_or("record requires --output FILE")?)
             } else {
@@ -326,14 +374,17 @@ fn run() -> Result<(), String> {
                 label,
                 duration,
                 interval,
-                drm,
-                cutefish,
                 command == "snapshot",
-                battery_only,
+                CaptureMode {
+                    drm,
+                    cutefish,
+                    battery_only,
+                    extended,
+                },
             )?;
             if let Some(path) = output {
                 save(&path, &session)?;
-                print!("{}", analysis::report(&session));
+                print!("{}", analysis::report(&session, None));
                 eprintln!("Saved {}", path.display());
             } else {
                 serde_json::to_writer_pretty(io::stdout(), &session).map_err(|e| e.to_string())?;
@@ -343,30 +394,55 @@ fn run() -> Result<(), String> {
         }
         "diagnose" => diagnose(&args),
         "report" => {
-            if args.len() != 2 {
-                return fail("report requires exactly one session filename");
+            let path = args.get(1).ok_or("report requires a session filename")?;
+            let tail = match args.len() {
+                2 => None,
+                4 if args[2] == "--tail" => Some(positive(&args[3], "--tail", 1, 3600)?),
+                _ => {
+                    return fail(
+                        "report requires one session filename and optional --tail SECONDS",
+                    );
+                }
+            };
+            let mut session = load(path)?;
+            if let Some(seconds) = tail {
+                select_tail(&mut session, seconds);
             }
-            print!("{}", analysis::report(&load(&args[1])?));
+            print!("{}", analysis::report(&session, tail));
             Ok(())
         }
         "compare" => {
             if args.len() < 3 {
                 return fail("compare requires A.json and B.json");
             }
-            let a = load(&args[1])?;
-            let b = load(&args[2])?;
+            let mut a = load(&args[1])?;
+            let mut b = load(&args[2])?;
             let mut repeat = None;
             let mut change = "unspecified".to_owned();
+            let mut tail = None;
             let mut i = 3;
             while let Some(arg) = args.get(i) {
                 match arg.as_str() {
                     "--repeat-baseline" => repeat = Some(load(&take_value(&args, &mut i, arg)?)?),
                     "--change" => change = take_value(&args, &mut i, arg)?,
+                    "--tail" => {
+                        tail = Some(positive(&take_value(&args, &mut i, arg)?, arg, 1, 3600)?)
+                    }
                     _ => return fail(format!("Unknown compare argument: {arg}")),
                 }
                 i += 1;
             }
-            print!("{}", analysis::compare(&a, &b, repeat.as_ref(), &change));
+            if let Some(seconds) = tail {
+                select_tail(&mut a, seconds);
+                select_tail(&mut b, seconds);
+                if let Some(r) = &mut repeat {
+                    select_tail(r, seconds);
+                }
+            }
+            print!(
+                "{}",
+                analysis::compare(&a, &b, repeat.as_ref(), &change, tail)
+            );
             Ok(())
         }
         _ => fail(format!("Unknown command: {command}\n{HELP}")),
@@ -376,5 +452,51 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("battery-doctor: {e}");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use crate::model::Sample;
+
+    #[test]
+    fn tail_uses_only_actual_samples_at_or_after_cutoff() {
+        let mut s = Session {
+            samples: [0, 60_000, 119_999, 120_001, 180_000]
+                .into_iter()
+                .map(|elapsed_ms| Sample {
+                    elapsed_ms,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        select_tail(&mut s, 60);
+        assert_eq!(s.samples[0].elapsed_ms, 120_001);
+        assert_eq!(s.samples.len(), 2);
+    }
+
+    #[test]
+    fn old_schema_does_not_require_extended_fields() {
+        let s = Session {
+            schema: 1,
+            samples: vec![Sample::default()],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("\"extended\""));
+        assert!(!json.contains("extended_requested"));
+        let old: Session = serde_json::from_str(&json).unwrap();
+        assert!(!old.extended_requested);
+        assert!(old.samples[0].extended.is_none());
+    }
+
+    #[test]
+    fn lightweight_mode_rejects_detailed_observers() {
+        assert!(validate_mode(true, false, false, true).is_err());
+        assert!(validate_mode(true, true, false, false).is_err());
+        assert!(validate_mode(true, false, true, false).is_err());
+        assert!(validate_mode(true, false, false, false).is_ok());
     }
 }

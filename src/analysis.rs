@@ -317,7 +317,7 @@ fn configuration(s: &Session) -> (Vec<Backlight>, Vec<Connector>, Vec<(String, S
     hz.sort();
     (b, c, hz)
 }
-pub fn report(s: &Session) -> String {
+pub fn report(s: &Session, tail: Option<u64>) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     let p = power(s);
@@ -328,6 +328,12 @@ pub fn report(s: &Session) -> String {
         s.samples.len(),
         p.elapsed_s
     );
+    if let Some(seconds) = tail {
+        let _ = writeln!(
+            out,
+            "All metrics selected from the final at most {seconds}s (profile metadata refers to the original run)."
+        );
+    }
     let _ = writeln!(out, "Battery discharge: {} [{}]", fmt_w(&p), p.method);
     let _ = writeln!(
         out,
@@ -347,6 +353,8 @@ pub fn report(s: &Session) -> String {
         "Collector mode: {}",
         if s.battery_only_requested {
             "battery-only (no GPU/display scans)"
+        } else if s.extended_requested {
+            "extended"
         } else {
             "full"
         }
@@ -530,6 +538,26 @@ pub fn report(s: &Session) -> String {
         );
     }
     if let Some(last) = s.samples.last() {
+        for output in &last.compositor {
+            let mut state = output
+                .states
+                .iter()
+                .map(|(key, value)| format!("{}={}", key.escape_default(), value.escape_default()))
+                .collect::<Vec<_>>();
+            for key in ["last-kernel-sequence", "last-kernel-time-ms"] {
+                if let Some(value) = output.gauges.get(key) {
+                    state.push(format!("{key}={value}"));
+                }
+            }
+            if !state.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "Cutefish {} state: {}",
+                    output.output.escape_default(),
+                    state.join(", ")
+                );
+            }
+        }
         let active = last
             .devices
             .iter()
@@ -542,9 +570,28 @@ pub fn report(s: &Session) -> String {
             last.devices.len()
         );
     }
+    crate::extended::report::report(&mut out, s, tail);
     out
 }
-pub fn compare(a: &Session, b: &Session, repeat: Option<&Session>, change: &str) -> String {
+pub fn compare(
+    a: &Session,
+    b: &Session,
+    repeat: Option<&Session>,
+    change: &str,
+    tail: Option<u64>,
+) -> String {
+    let mut out = compare_power(a, b, repeat, change, tail);
+    // Activity telemetry is useful even when battery power cannot be established.
+    crate::extended::report::compare(&mut out, a, b, repeat, tail);
+    out
+}
+fn compare_power(
+    a: &Session,
+    b: &Session,
+    repeat: Option<&Session>,
+    change: &str,
+    tail: Option<u64>,
+) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     let (pa, pb) = (power(a), power(b));
@@ -563,6 +610,12 @@ pub fn compare(a: &Session, b: &Session, repeat: Option<&Session>, change: &str)
         pb.method,
         pb.elapsed_s
     );
+    if let Some(seconds) = tail {
+        let _ = writeln!(
+            out,
+            "All metrics selected from the final at most {seconds}s (profile metadata refers to the original runs)."
+        );
+    }
     let (Some(aw), Some(bw)) = (pa.watts, pb.watts) else {
         out.push_str(
             "INCONCLUSIVE: require two valid discharging intervals with usable sensors.\n",
@@ -573,7 +626,7 @@ pub fn compare(a: &Session, b: &Session, repeat: Option<&Session>, change: &str)
         out.push_str("INCONCLUSIVE: battery identities differ.\n");
         return out;
     }
-    let (base, drift, repeated, resolution, repeat_w) = if let Some(r) = repeat {
+    let (base, drift, repeated, resolution, repeat_w, repeat_short) = if let Some(r) = repeat {
         let pr = power(r);
         let _ = writeln!(
             out,
@@ -592,6 +645,7 @@ pub fn compare(a: &Session, b: &Session, repeat: Option<&Session>, change: &str)
             || a.battery_only_requested != r.battery_only_requested
             || a.drm_clients_requested != r.drm_clients_requested
             || a.cutefish_requested != r.cutefish_requested
+            || a.extended_requested != r.extended_requested
             || a.power_profile_start != r.power_profile_start
             || a.platform_profile != r.platform_profile
             || a.power_profile_start != a.power_profile_end
@@ -600,7 +654,7 @@ pub fn compare(a: &Session, b: &Session, repeat: Option<&Session>, change: &str)
             out.push_str("INCONCLUSIVE: repeat baseline differs in battery, sensor method, visible configuration or profile.\n");
             return out;
         }
-        if pr.elapsed_s < 120. {
+        if pr.elapsed_s < 120. && tail.is_none() {
             out.push_str("INCONCLUSIVE: repeat baseline too short; use at least 120 s.\n");
             return out;
         }
@@ -613,9 +667,10 @@ pub fn compare(a: &Session, b: &Session, repeat: Option<&Session>, change: &str)
                 .max(pr.gauge_step_w.unwrap_or(0.))
                 + pb.gauge_step_w.unwrap_or(0.),
             v,
+            pr.elapsed_s < 120.,
         )
     } else {
-        (aw, 0., false, 0., aw)
+        (aw, 0., false, 0., aw, false)
     };
     let difference = bw - base;
     let _ = writeln!(
@@ -626,6 +681,7 @@ pub fn compare(a: &Session, b: &Session, repeat: Option<&Session>, change: &str)
     if a.battery_only_requested != b.battery_only_requested
         || a.drm_clients_requested != b.drm_clients_requested
         || a.cutefish_requested != b.cutefish_requested
+        || a.extended_requested != b.extended_requested
     {
         out.push_str("Collector mode differs: confirm that observer overhead is the intended intervention.\n");
     }
@@ -638,6 +694,7 @@ pub fn compare(a: &Session, b: &Session, repeat: Option<&Session>, change: &str)
     if pa.method != pb.method
         || pa.elapsed_s < 120.
         || pb.elapsed_s < 120.
+        || repeat_short
         || a.power_profile_start != a.power_profile_end
         || b.power_profile_start != b.power_profile_end
     {
@@ -730,10 +787,10 @@ mod tests {
         let a = fixture(8., "Discharging", 180000);
         let b = fixture(6., "Discharging", 180000);
         let a2 = fixture(8.1, "Discharging", 180000);
-        assert!(compare(&a, &b, None, "refresh").contains("OBSERVED ONLY"));
-        assert!(compare(&a, &b, Some(&a2), "refresh").contains("REPEATED BASELINE"));
+        assert!(compare(&a, &b, None, "refresh", None).contains("OBSERVED ONLY"));
+        assert!(compare(&a, &b, Some(&a2), "refresh", None).contains("REPEATED BASELINE"));
         let drifting = fixture(10., "Discharging", 180000);
-        assert!(compare(&a, &b, Some(&drifting), "refresh").contains("baseline drift"));
+        assert!(compare(&a, &b, Some(&drifting), "refresh", None).contains("baseline drift"));
     }
     #[test]
     fn external_power_rejected() {
@@ -752,7 +809,8 @@ mod tests {
             s
         };
         assert!(
-            compare(&coarse(8.), &coarse(7.), Some(&coarse(8.)), "test").contains("INCONCLUSIVE")
+            compare(&coarse(8.), &coarse(7.), Some(&coarse(8.)), "test", None)
+                .contains("INCONCLUSIVE")
         );
     }
     #[test]

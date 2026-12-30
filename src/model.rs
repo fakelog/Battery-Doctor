@@ -94,6 +94,12 @@ pub struct OutputStats {
     pub counters: BTreeMap<String, u64>,
     pub refresh_hz: Option<f64>,
     pub pacing_hz: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_cpu_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gauges: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub states: BTreeMap<String, String>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Sample {
@@ -114,6 +120,8 @@ pub struct Sample {
     pub devices: Vec<Device>,
     pub compositor: Vec<OutputStats>,
     pub compositor_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended: Option<crate::extended::Telemetry>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
@@ -128,5 +136,11 @@ pub struct Session {
     pub drm_clients_requested: bool,
     #[serde(default)]
     pub battery_only_requested: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub extended_requested: bool,
     pub samples: Vec<Sample>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
